@@ -70,7 +70,7 @@ var (
 )
 
 // wrapperAnnouncement is one NewProofWrapperHashes entry. DepsHash and TxsHash are the
-// eth/76 coverage hints. Meta is the txs-meta item, the empty list when absent.
+// eth/75 coverage hints. Meta is the txs-meta item, the empty list when absent.
 type wrapperAnnouncement struct {
 	Mode     uint64
 	Length   uint64
@@ -250,7 +250,7 @@ func (f *wrapperFixture) deps() [][]byte {
 	return content.Deps
 }
 
-// depsHash and txsHash are the eth/76 coverage hints.
+// depsHash and txsHash are the eth/75 coverage hints.
 func (f *wrapperFixture) depsHash() common.Hash { return crypto.Keccak256Hash(f.deps()...) }
 
 func (f *wrapperFixture) txsHash() common.Hash { return hashesDigest(f.txHashes()) }
