@@ -185,6 +185,7 @@ func (s *Suite) Eth75Tests() []utesting.Test {
 		{Name: "ReferenceInFullResponseDisconnects", Fn: s.TestReferenceInFullResponseDisconnects},
 		{Name: "MalformedAnnouncementDisconnects", Fn: s.TestMalformedAnnouncementDisconnects},
 		{Name: "BlobCarryingWrapperNoPenalty", Fn: s.TestBlobCarryingWrapperNoPenalty},
+		{Name: "ElidedFrameBlobTxNoCellsBeforeValidation", Fn: s.TestElidedFrameBlobTxNoCellsBeforeValidation},
 	}
 }
 
