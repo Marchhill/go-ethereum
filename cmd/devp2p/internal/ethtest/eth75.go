@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
@@ -40,9 +41,14 @@ const (
 
 	maxAnnounced75 = 64
 	maxRequested75 = 32
+	// maxAnnouncementBytes75 bounds a NewProofWrapperHashes payload: 64 entries of the largest
+	// encoding.
+	maxAnnouncementBytes75 = 6787
 
 	// noPenaltyWindow is how long a test waits for a disconnection that must not come.
 	noPenaltyWindow = 3 * time.Second
+	// repeatedFailures75 is how many aggregate failures a test repeats on one connection.
+	repeatedFailures75 = 5
 )
 
 // wrapperAnnouncement75 is a NewProofWrapperHashes entry [length, hash, deps-hash, txs-hash,
@@ -104,6 +110,12 @@ func (s *Suite) Eth75Tests() []utesting.Test {
 		{Name: "MalformedAnnouncementDisconnects", Fn: s.TestMalformedAnnouncementDisconnects},
 		{Name: "BlobCarryingWrapperNoPenalty", Fn: s.TestBlobCarryingWrapperNoPenalty},
 		{Name: "ElidedFrameBlobTxNoCellsBeforeValidation", Fn: s.TestElidedFrameBlobTxNoCellsBeforeValidation},
+		{Name: "CorrectBlobFlagNoPenalty", Fn: s.TestCorrectBlobFlagNoPenalty},
+		{Name: "FalseBlobFlagDisconnects", Fn: s.TestFalseBlobFlagDisconnects},
+		{Name: "ReservedFlagBitsNotFetched", Fn: s.TestReservedFlagBitsNotFetched},
+		{Name: "MaxSizeAnnouncementFetched", Fn: s.TestMaxSizeAnnouncementFetched},
+		{Name: "RepeatedAggregateFailuresNoPenalty", Fn: s.TestRepeatedAggregateFailuresNoPenalty},
+		{Name: "RetainedProofFailureNoPenalty", Fn: s.TestRetainedProofFailureNoPenalty},
 	}
 }
 
@@ -357,6 +369,211 @@ without penalizing the peer or fetching it again.`)
 		var again getProofWrappersPacket75
 		if rlp.DecodeBytes(data, &again) == nil && slices.Contains(again.Hashes, f.hash) {
 			t.Fatal("node fetched a blob-carrying wrapper it already discarded")
+		}
+	}
+}
+
+func (s *Suite) TestCorrectBlobFlagNoPenalty(t *utesting.T) {
+	t.Log(`This test announces a wrapper of a plain transaction with flags 0 and, on another
+connection, one of a blob-carrying transaction with flags 1, and serves each with a proof that
+verifies. Each flag matches the wrapper, so the node must not disconnect.`)
+	for _, blob := range []bool{false, true} {
+		if !s.serveWithoutPenalty75(t, newFixture75(wrapperOptions75{blob: blob})) {
+			return
+		}
+	}
+}
+
+func (s *Suite) TestFalseBlobFlagDisconnects(t *utesting.T) {
+	t.Log(`This test announces a plain wrapper with the blob flag set and serves it with a proof
+that verifies, then, on another connection, a blob-carrying wrapper with the flag clear served
+with a proof that does not. A false flag is a hint mismatch: the node must disconnect, before
+and regardless of proof validity.`)
+	for _, opts := range []wrapperOptions75{{}, {blob: true, corruptProof: true}} {
+		conn := s.dialEth75(t)
+		if conn == nil {
+			return
+		}
+		f := newFixture75(opts)
+		ann := f.announcement()
+		ann.Flags ^= blobFlag75
+		req := conn.announceAndAwaitRequest75(t, ann)
+		if err := conn.serveWrappers75(req, func(common.Hash) []byte { return f.wrapper }); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		err := conn.expectDisconnect75()
+		conn.Close()
+		if err != nil {
+			t.Fatalf("blob %v announced with flags %d: %v", opts.blob, ann.Flags, err)
+		}
+	}
+}
+
+func (s *Suite) TestReservedFlagBitsNotFetched(t *utesting.T) {
+	t.Log(`This test announces a plain wrapper with flags 0x02 and, on another connection, a
+blob-carrying wrapper with flags 0x03: a correct blob bit and a reserved bit set. The node must
+reject each before fetching. It may disconnect. As a control, it must then fetch a wrapper
+announced with correct flags.`)
+	for _, blob := range []bool{false, true} {
+		conn := s.dialEth75(t)
+		if conn == nil {
+			return
+		}
+		f := newFixture75(wrapperOptions75{blob: blob})
+		ann := f.announcement()
+		ann.Flags |= 0x02
+		if err := conn.announce75(ann); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		fetched, err := conn.fetchedWithin75(f.hash, quietPeriod)
+		conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fetched {
+			t.Fatalf("node fetched a wrapper announced with flags %#x", ann.Flags)
+		}
+	}
+	conn := s.dialEth75(t)
+	if conn == nil {
+		return
+	}
+	defer conn.Close()
+	f := newFixture75(wrapperOptions75{})
+	req := conn.announceAndAwaitRequest75(t, f.announcement())
+	if !slices.Contains(req.Hashes, f.hash) {
+		t.Fatalf("node requested %v, not the correctly announced %v", req.Hashes, f.hash)
+	}
+}
+
+func (s *Suite) TestMaxSizeAnnouncementFetched(t *utesting.T) {
+	t.Log(`This test sends a NewProofWrapperHashes of exactly 6,787 bytes, the largest allowed:
+64 entries with three-byte lengths, one a real wrapper. The node must accept it and fetch
+from it without disconnecting.`)
+	conn := s.dialEth75(t)
+	if conn == nil {
+		return
+	}
+	defer conn.Close()
+	f := newFixture75(wrapperOptions75{})
+	anns := sortedAnnouncements75(maxAnnounced75 - 1)
+	for i := range anns {
+		anns[i].Length = maxWrapperBytes
+		anns[i].Flags = blobFlag75
+	}
+	anns = append(anns, f.announcement())
+	slices.SortFunc(anns, func(a, b wrapperAnnouncement75) int { return bytes.Compare(a.Hash[:], b.Hash[:]) })
+	if enc, _ := rlp.EncodeToBytes(anns); len(enc) != maxAnnouncementBytes75 {
+		t.Fatalf("announcement has %d bytes, want %d", len(enc), maxAnnouncementBytes75)
+	}
+	if err := conn.announce75(anns...); err != nil {
+		t.Fatal(err)
+	}
+	req := conn.awaitRequest75(t)
+	if !slices.ContainsFunc(anns, func(a wrapperAnnouncement75) bool { return slices.Contains(req.Hashes, a.Hash) }) {
+		t.Fatalf("node requested %v, none of them announced", req.Hashes)
+	}
+	resp := &proofWrappersPacket75{RequestId: req.RequestId}
+	if slices.Contains(req.Hashes, f.hash) {
+		resp.Wrappers = []servedWrapper75{{Hash: f.hash, Wrapper: f.wrapper}}
+	}
+	if err := conn.Write(ethProto, proofWrappersMsg, resp); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.checkAlive75(); err != nil {
+		t.Fatalf("node penalized a maximal announcement: %v", err)
+	}
+}
+
+func (s *Suite) TestRepeatedAggregateFailuresNoPenalty(t *utesting.T) {
+	t.Log(`This test serves, one after another on one connection, distinct wrappers sharing an
+aggregate that does not verify. Only repeated retained-proof failures may be penalized, so
+the node must discard each without disconnecting.`)
+	conn := s.dialEth75(t)
+	if conn == nil {
+		return
+	}
+	defer conn.Close()
+	for i := 0; i < repeatedFailures75; i++ {
+		f := newFixture75(wrapperOptions75{corruptProof: true})
+		req := conn.announceAndAwaitRequest75(t, f.announcement())
+		if err := conn.serveWrappers75(req, func(common.Hash) []byte { return f.wrapper }); err != nil {
+			t.Fatalf("after %d failures: %v", i, err)
+		}
+		if err := conn.checkAlive75(); err != nil {
+			t.Fatalf("node penalized aggregate failure %d: %v", i+1, err)
+		}
+	}
+	if err := conn.expectNoDisconnect75(noPenaltyWindow); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (s *Suite) TestRetainedProofFailureNoPenalty(t *utesting.T) {
+	t.Log(`This test serves a wrapper whose aggregate verifies but whose transaction retains a
+secp256k1 proof frame signed by the wrong key. A single retained-proof failure must cause
+discard without penalty.`)
+	s.serveWithoutPenalty75(t, newFixture75(wrapperOptions75{retainedProof: true}))
+}
+
+// serveWithoutPenalty75 announces f on a new connection, serves it when requested and checks
+// that the node keeps the connection. It returns false if the node does not offer eth/75.
+func (s *Suite) serveWithoutPenalty75(t *utesting.T, f *wrapperFixture75) bool {
+	conn := s.dialEth75(t)
+	if conn == nil {
+		return false
+	}
+	defer conn.Close()
+	req := conn.announceAndAwaitRequest75(t, f.announcement())
+	if !slices.Contains(req.Hashes, f.hash) {
+		t.Fatalf("node requested %v, not the announced %v", req.Hashes, f.hash)
+	}
+	if err := conn.serveWrappers75(req, func(common.Hash) []byte { return f.wrapper }); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.expectNoDisconnect75(noPenaltyWindow); err != nil {
+		t.Fatalf("wrapper with flags %d: %v", f.flags, err)
+	}
+	if err := conn.checkAlive75(); err != nil {
+		t.Fatalf("wrapper with flags %d: %v", f.flags, err)
+	}
+	return true
+}
+
+// fetchedWithin75 reports whether the node requests hash within window. A disconnection
+// counts as no request.
+func (c *Conn) fetchedWithin75(hash common.Hash, window time.Duration) (bool, error) {
+	for deadline := time.Now().Add(window); ; {
+		data, err := c.readEthMsg(getProofWrappersMsg, deadline)
+		if err != nil {
+			return false, nil
+		}
+		var req getProofWrappersPacket75
+		if err := rlp.DecodeBytes(data, &req); err != nil {
+			return false, fmt.Errorf("invalid GetProofWrappers: %v", err)
+		}
+		if slices.Contains(req.Hashes, hash) {
+			return true, nil
+		}
+	}
+}
+
+// expectNoDisconnect75 reads until window passes and fails if the node disconnects meanwhile.
+func (c *Conn) expectNoDisconnect75(window time.Duration) error {
+	c.SetReadDeadline(time.Now().Add(window))
+	for {
+		code, data, _, err := c.Conn.Read()
+		switch {
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			return nil
+		case err != nil:
+			return fmt.Errorf("connection lost: %v", err)
+		case code == discMsg:
+			return fmt.Errorf("node disconnected: %s", discReason(data))
+		case code == pingMsg:
+			c.Write(baseProto, pongMsg, []byte{})
 		}
 	}
 }

@@ -105,4 +105,12 @@ func TestEth75Fixtures(t *testing.T) {
 			}
 		}
 	}
+	// EIP-8437's largest announcement: 64 entries of the largest length and flags 1.
+	anns := make([]wrapperAnnouncement75, maxAnnounced75)
+	for i := range anns {
+		anns[i] = wrapperAnnouncement75{Length: maxWrapperBytes, Hash: common.BigToHash(common.Big1), Flags: blobFlag75}
+	}
+	if enc, _ := rlp.EncodeToBytes(anns); len(enc) != maxAnnouncementBytes75 {
+		t.Errorf("largest announcement has %d bytes, want %d", len(enc), maxAnnouncementBytes75)
+	}
 }
