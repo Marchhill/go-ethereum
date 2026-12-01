@@ -94,3 +94,38 @@ func TestCheckDependencyProofs(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckDependencyProofsPrefix(t *testing.T) {
+	proof := []byte("proof")
+	proofHash := crypto.Keccak256Hash(proof)
+	withProof := &eth74Header{number: 3, proofHash: &proofHash, built: true}
+
+	tests := []struct {
+		name    string
+		headers []*eth74Header
+		proofs  [][]byte
+		valid   bool
+	}{
+		{"full", []*eth74Header{withProof, nil}, [][]byte{proof, {}}, true},
+		{"prefix", []*eth74Header{withProof, nil}, [][]byte{proof}, true},
+		{"no entries", []*eth74Header{withProof, nil}, nil, true},
+		{"empty request", nil, nil, true},
+		{"entry for empty request", nil, [][]byte{{}}, false},
+		{"too many entries", []*eth74Header{nil}, [][]byte{{}, {}}, false},
+		{"invalid entry in prefix", []*eth74Header{withProof, nil}, [][]byte{[]byte("other")}, false},
+	}
+	for _, test := range tests {
+		err := checkDependencyProofsPrefix(test.headers, &dependencyProofsPacket{Proofs: test.proofs})
+		if (err == nil) != test.valid {
+			t.Errorf("%s: got error %v, want valid %v", test.name, err, test.valid)
+		}
+	}
+}
+
+func TestDiscReason(t *testing.T) {
+	for _, data := range [][]byte{{0xc1, 0x02}, {0x02}} {
+		if got := discReason(data); got != "breach of protocol" {
+			t.Errorf("%x: got %q", data, got)
+		}
+	}
+}

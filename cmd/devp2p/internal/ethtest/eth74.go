@@ -24,6 +24,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -49,6 +51,20 @@ const (
 	eth74BuiltBlocks = 2
 	// eth74MaxHeaders bounds how far back from the head the suite queries.
 	eth74MaxHeaders = 16
+
+	// eth74OverLimitHashes is the length of the over-limit request: the most hashes
+	// go-ethereum serves in any eth request, above the limit a client sets for proofs.
+	eth74OverLimitHashes = 1024
+
+	// The flood test has floodPeers peers send floodHashes-hash requests as fast as the
+	// node reads them for floodDuration, each reconnecting when disconnected, while
+	// another peer sends one request a second.
+	floodPeers    = 4
+	floodHashes   = 32
+	floodDuration = 10 * time.Second
+	// floodTimeout bounds how long the well-behaved peer waits for each response, and
+	// after the flood for the node to serve it in full again.
+	floodTimeout = 5 * time.Second
 )
 
 // Positions of the block header fields the suite reads. EIP-8288 appends
@@ -101,6 +117,9 @@ func (s *Suite) Eth74Tests() []utesting.Test {
 		{Name: "GetDependencyProofs", Fn: s.TestGetDependencyProofs},
 		{Name: "GetDependencyProofsUnknown", Fn: s.TestGetDependencyProofsUnknown},
 		{Name: "GetDependencyProofsRequestID", Fn: s.TestGetDependencyProofsRequestID},
+		{Name: "GetDependencyProofsEmptyRequest", Fn: s.TestGetDependencyProofsEmptyRequest},
+		{Name: "GetDependencyProofsOverLimit", Fn: s.TestGetDependencyProofsOverLimit},
+		{Name: "GetDependencyProofsFlood", Fn: s.TestGetDependencyProofsFlood},
 	}
 }
 
@@ -178,6 +197,236 @@ either response. Each response must carry the id of the request it answers.`)
 	}
 }
 
+func (s *Suite) TestGetDependencyProofsEmptyRequest(t *utesting.T) {
+	t.Log(`This test requests the dependency proofs of no blocks. The response must have no
+entries, as one with more entries than the request had hashes is invalid, and the node
+must keep serving the peer.`)
+	conn, _ := s.dialEth74(t)
+	if conn == nil {
+		return
+	}
+	defer conn.Close()
+	if err := conn.checkProofs(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.checkProofs([]*eth74Header{nil}); err != nil {
+		t.Fatalf("after the empty request: %v", err)
+	}
+}
+
+func (s *Suite) TestGetDependencyProofsOverLimit(t *utesting.T) {
+	t.Log(`This test requests the dependency proofs of 1024 blocks, known and unknown
+interleaved, more than a client need serve at once. The node must answer: with at most
+one entry per hash, covering a prefix of the request, each entry valid for its hash.
+The request is valid, so the node must not disconnect and must keep serving the peer.`)
+	conn, status := s.dialEth74(t)
+	if conn == nil {
+		return
+	}
+	defer conn.Close()
+	headers := s.eth74Chain(t, conn, status.LatestBlockHash)
+	req := make([]*eth74Header, eth74OverLimitHashes)
+	for i := 0; i < len(req); i += 2 {
+		req[i] = headers[(i/2)%len(headers)]
+	}
+	resp, err := conn.fetchProofs(req, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDependencyProofsPrefix(req, resp); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("node served %d of %d entries", len(resp.Proofs), len(req))
+	if err := conn.checkProofs(headers[len(headers)-1:]); err != nil {
+		t.Fatalf("after the over-limit request: %v", err)
+	}
+}
+
+func (s *Suite) TestGetDependencyProofsFlood(t *utesting.T) {
+	t.Log(`This test has 4 peers flood the node with dependency proof requests for 10
+seconds, each reconnecting when disconnected, while another peer sends one request a
+second. Each response must be valid, the node must answer the well-behaved peer
+throughout, cover at least one of its requests in full during the flood, and serve it,
+and a newly connected peer, in full afterwards. The flooding peers may be throttled or
+disconnected.`)
+	conn, status := s.dialEth74(t)
+	if conn == nil {
+		return
+	}
+	defer conn.Close()
+	headers := s.eth74Chain(t, conn, status.LatestBlockHash)
+	req := append([]*eth74Header{nil}, headers...)
+	floodReq := make([]*eth74Header, floodHashes)
+	for i := range floodReq {
+		floodReq[i] = headers[i%len(headers)]
+	}
+
+	end := time.Now().Add(floodDuration)
+	stats := make([]floodStats, floodPeers)
+	var wg sync.WaitGroup
+	for i := range stats {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			stats[i] = s.flood(floodReq, end)
+		}()
+	}
+
+	var answered, full int
+	for time.Now().Before(end) {
+		resp, err := conn.fetchProofs(req, floodTimeout)
+		if err == nil {
+			err = checkDependencyProofsPrefix(req, resp)
+		}
+		if err != nil {
+			wg.Wait()
+			t.Fatalf("well-behaved peer, request %d of the flood: %v", answered+1, err)
+		}
+		answered++
+		if len(resp.Proofs) == len(req) {
+			full++
+		}
+		time.Sleep(time.Second)
+	}
+	wg.Wait()
+	for i, st := range stats {
+		t.Logf("flooding peer %d: %d connections, %d requests, %d responses, %d short, disconnections %v", i, st.connections, st.sent, st.answered, st.short, st.disconnects)
+		if st.err != nil {
+			t.Fatalf("flooding peer %d: %v", i, st.err)
+		}
+	}
+	t.Logf("well-behaved peer: %d responses during the flood, %d in full", answered, full)
+	if full == 0 {
+		t.Fatal("node did not serve the well-behaved peer in full once during the flood")
+	}
+	if err := conn.awaitFullProofs(req, floodTimeout); err != nil {
+		t.Fatalf("well-behaved peer after the flood: %v", err)
+	}
+	fresh, _ := s.dialEth74(t)
+	if fresh == nil {
+		t.Fatal("node did not negotiate eth/74 with a new peer after the flood")
+	}
+	defer fresh.Close()
+	if err := fresh.awaitFullProofs(req, floodTimeout); err != nil {
+		t.Fatalf("new peer after the flood: %v", err)
+	}
+}
+
+// floodStats is what a flooding peer saw. disconnects counts the node's disconnect
+// reasons, and err is set if the node sent an invalid response.
+type floodStats struct {
+	connections, sent, answered, short int
+	disconnects                        map[string]int
+	err                                error
+}
+
+// flood floods the node with requests for the given blocks from one peer until end,
+// reconnecting whenever the node disconnects it. It stops early if the node refuses the
+// connection or sends an invalid response.
+func (s *Suite) flood(headers []*eth74Header, end time.Time) floodStats {
+	st := floodStats{disconnects: make(map[string]int)}
+	for st.err == nil && time.Now().Before(end) {
+		c, err := s.dial()
+		if err != nil {
+			break
+		}
+		c.caps = []p2p.Cap{{Name: "eth", Version: eth74}}
+		c.ourHighestProtoVersion = eth74
+		if c.handshake() != nil || c.negotiatedProtoVersion != eth74 {
+			c.Close()
+			break
+		}
+		if _, err := c.adoptStatus(); err != nil {
+			c.Close()
+			break
+		}
+		st.connections++
+		c.flood(headers, end, &st)
+		c.Close()
+	}
+	return st
+}
+
+// flood sends requests for the given blocks without waiting for responses until end,
+// checking the responses as they arrive. It stops early if the node disconnects or stops
+// reading.
+func (c *Conn) flood(headers []*eth74Header, end time.Time, st *floodStats) {
+	// Request ids count up from 1, each taken before its request is written, as the
+	// response can arrive before the write returns.
+	var (
+		lastID atomic.Uint64
+		sent   int
+		done   = make(chan struct{})
+	)
+	go func() {
+		defer close(done)
+		for time.Now().Before(end) {
+			if c.requestProofs(lastID.Add(1), headers) != nil {
+				return
+			}
+			sent++
+		}
+	}()
+	c.SetReadDeadline(end.Add(timeout))
+	for {
+		code, data, _, err := c.Conn.Read()
+		if err != nil {
+			if !isTimeout(err) {
+				st.disconnects["connection closed"]++
+			}
+			break
+		}
+		if code == discMsg {
+			st.disconnects[discReason(data)]++
+			break
+		}
+		if code != protoOffset(ethProto)+dependencyProofsMsg {
+			continue
+		}
+		var resp dependencyProofsPacket
+		if err := rlp.DecodeBytes(data, &resp); err != nil {
+			st.err = fmt.Errorf("invalid DependencyProofs: %v", err)
+			break
+		}
+		if resp.RequestId == 0 || resp.RequestId > lastID.Load() {
+			st.err = fmt.Errorf("response carries request id %d, which no sent request has", resp.RequestId)
+			break
+		}
+		if err := checkDependencyProofsPrefix(headers, &resp); err != nil {
+			st.err = err
+			break
+		}
+		st.answered++
+		if len(resp.Proofs) < len(headers) {
+			st.short++
+		}
+	}
+	<-done
+	st.sent += sent
+}
+
+// awaitFullProofs requests the proofs of the given blocks until the node answers in full,
+// for up to wait.
+func (c *Conn) awaitFullProofs(headers []*eth74Header, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		resp, err := c.fetchProofs(headers, time.Until(deadline))
+		if err != nil {
+			return err
+		}
+		if err := checkDependencyProofsPrefix(headers, resp); err != nil {
+			return err
+		}
+		if len(resp.Proofs) == len(headers) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("node served %d of %d entries until timing out", len(resp.Proofs), len(headers))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // dialEth74 connects offering eth/74 next to the versions the node may prefer instead, and
 // completes the status exchange. It returns nil, logging why, if the node does not
 // negotiate eth/74.
@@ -244,18 +493,28 @@ func (s *Suite) buildEth74Chain(conn *Conn, headHash common.Hash) ([]*eth74Heade
 // checkProofs requests the proofs of the given blocks, nil standing for an unknown hash,
 // and checks the response.
 func (c *Conn) checkProofs(headers []*eth74Header) error {
-	id := randomRequestID()
-	if err := c.requestProofs(id, headers); err != nil {
-		return err
-	}
-	resp, err := c.readProofs(time.Now().Add(timeout))
+	resp, err := c.fetchProofs(headers, timeout)
 	if err != nil {
 		return err
 	}
-	if resp.RequestId != id {
-		return fmt.Errorf("response carries request id %d, want %d", resp.RequestId, id)
-	}
 	return checkDependencyProofs(headers, resp)
+}
+
+// fetchProofs requests the proofs of the given blocks, nil standing for an unknown hash,
+// and returns the response, which it checks only for the request id.
+func (c *Conn) fetchProofs(headers []*eth74Header, wait time.Duration) (*dependencyProofsPacket, error) {
+	id := randomRequestID()
+	if err := c.requestProofs(id, headers); err != nil {
+		return nil, err
+	}
+	resp, err := c.readProofs(time.Now().Add(wait))
+	if err != nil {
+		return nil, err
+	}
+	if resp.RequestId != id {
+		return nil, fmt.Errorf("response carries request id %d, want %d", resp.RequestId, id)
+	}
+	return resp, nil
 }
 
 func (c *Conn) requestProofs(id uint64, headers []*eth74Header) error {
@@ -289,8 +548,18 @@ func checkDependencyProofs(headers []*eth74Header, resp *dependencyProofsPacket)
 	if len(resp.Proofs) != len(headers) {
 		return fmt.Errorf("response has %d entries for %d hashes", len(resp.Proofs), len(headers))
 	}
-	for i, h := range headers {
-		proof := resp.Proofs[i]
+	return checkDependencyProofsPrefix(headers, resp)
+}
+
+// checkDependencyProofsPrefix checks a response that may cover only a prefix of the
+// request, as EIP-8512 allows: it must not have more entries than the request had hashes,
+// and each entry must be valid for the hash at its position.
+func checkDependencyProofsPrefix(headers []*eth74Header, resp *dependencyProofsPacket) error {
+	if len(resp.Proofs) > len(headers) {
+		return fmt.Errorf("response has %d entries for %d hashes", len(resp.Proofs), len(headers))
+	}
+	for i, proof := range resp.Proofs {
+		h := headers[i]
 		switch {
 		case h == nil:
 			if len(proof) != 0 {
@@ -322,13 +591,30 @@ func (c *Conn) readEthMsg(code uint64, deadline time.Time) ([]byte, error) {
 		}
 		switch got {
 		case discMsg:
-			return nil, errDisc
+			return nil, fmt.Errorf("%w: %s", errDisc, discReason(data))
 		case pingMsg:
 			c.Write(baseProto, pongMsg, []byte{})
 		case protoOffset(ethProto) + code:
 			return data, nil
 		}
 	}
+}
+
+// discReason decodes a Disconnect message, which carries the reason in a list or, from
+// some clients, bare.
+func discReason(data []byte) string {
+	var list struct {
+		Reason p2p.DiscReason
+		Rest   []rlp.RawValue `rlp:"tail"`
+	}
+	if rlp.DecodeBytes(data, &list) == nil {
+		return list.Reason.String()
+	}
+	var reason p2p.DiscReason
+	if rlp.DecodeBytes(data, &reason) == nil {
+		return reason.String()
+	}
+	return fmt.Sprintf("undecodable reason %x", data)
 }
 
 // header fetches the header of the given block.
@@ -435,8 +721,12 @@ func randomRequestID() uint64 {
 	return binary.BigEndian.Uint64(b[:])
 }
 
+// unsupportedForkCode is the Engine API error for a method the payload's fork does not use.
+const unsupportedForkCode = -38005
+
 // buildBlock has the node build an empty Amsterdam block on parent, import it and make it
-// the head, and returns its hash.
+// the head, and returns its hash. Before EIP-8288 activates, it builds with the Amsterdam
+// methods, which carry no dependency proof.
 func (ec *EngineClient) buildBlock(parent *eth74Header) (common.Hash, error) {
 	state := map[string]common.Hash{
 		"headBlockHash":      parent.hash,
@@ -467,7 +757,13 @@ func (ec *EngineClient) buildBlock(parent *eth74Header) (common.Hash, error) {
 		ExecutionPayload  json.RawMessage `json:"executionPayload"`
 		ExecutionRequests []hexutil.Bytes `json:"executionRequests"`
 	}
-	if err := ec.rpc("engine_getPayloadV7", &built, fcu.PayloadID); err != nil {
+	preFork := false
+	err := ec.rpc("engine_getPayloadV7", &built, fcu.PayloadID)
+	if rpcErr, ok := err.(*engineError); ok && rpcErr.Code == unsupportedForkCode {
+		preFork = true
+		err = ec.rpc("engine_getPayloadV6", &built, fcu.PayloadID)
+	}
+	if err != nil {
 		return common.Hash{}, err
 	}
 	var payload struct {
@@ -480,7 +776,12 @@ func (ec *EngineClient) buildBlock(parent *eth74Header) (common.Hash, error) {
 		built.ExecutionRequests = []hexutil.Bytes{}
 	}
 	var status engineStatus
-	if err := ec.rpc("engine_newPayloadV7", &status, built.ExecutionPayload, []common.Hash{}, common.Hash{}, built.ExecutionRequests, []hexutil.Bytes{}); err != nil {
+	if preFork {
+		err = ec.rpc("engine_newPayloadV5", &status, built.ExecutionPayload, []common.Hash{}, common.Hash{}, built.ExecutionRequests)
+	} else {
+		err = ec.rpc("engine_newPayloadV7", &status, built.ExecutionPayload, []common.Hash{}, common.Hash{}, built.ExecutionRequests, []hexutil.Bytes{})
+	}
+	if err != nil {
 		return common.Hash{}, err
 	}
 	if status.Status != "VALID" {
@@ -499,6 +800,14 @@ func (ec *EngineClient) buildBlock(parent *eth74Header) (common.Hash, error) {
 	}
 	return payload.BlockHash, nil
 }
+
+type engineError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	method  string
+}
+
+func (e *engineError) Error() string { return fmt.Sprintf("%s: %d %s", e.method, e.Code, e.Message) }
 
 type engineStatus struct {
 	Status          string  `json:"status"`
@@ -531,16 +840,14 @@ func (ec *EngineClient) rpc(method string, result any, params ...any) error {
 	defer res.Body.Close()
 	var reply struct {
 		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error  *engineError    `json:"error"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&reply); err != nil {
 		return fmt.Errorf("%s: %v", method, err)
 	}
 	if reply.Error != nil {
-		return fmt.Errorf("%s: %d %s", method, reply.Error.Code, reply.Error.Message)
+		reply.Error.method = method
+		return reply.Error
 	}
 	return json.Unmarshal(reply.Result, result)
 }
